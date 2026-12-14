@@ -1,0 +1,16 @@
+lo/
+dist/
+.build/
+.venv/
+logs/
+reports/
+cache/
+settings.json
+__pycache__/
+*.pyc
+test/*
+reference/*
+fonts/*
+!test/.gitkeep
+!reference/.gitkeep
+!fonts/.gitkeep
