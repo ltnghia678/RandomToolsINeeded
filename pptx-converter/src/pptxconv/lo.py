@@ -4,7 +4,7 @@ Design points
 - The source file is copied to an ASCII-named temp file first, so Vietnamese / any Unicode path is safe.
 - Every soffice call is placed in a Windows Job Object (KILL_ON_JOB_CLOSE) so cancel / timeout / crash never
   leaves an orphan soffice.bin; Session.close() also sweeps for any process still using this session's profile.
-- Fonts from the app's "fonts" folder are linked into the profile (user/fonts), where LibreOffice finds them.
+- Fonts from the app's "fonts" folder are copied into LibreOffice's share/fonts/truetype, where LibreOffice finds them.
 """
 from __future__ import annotations
 
@@ -23,11 +23,12 @@ from pathlib import Path
 from . import paths
 
 CREATE_NO_WINDOW = 0x08000000
+_USER_FONT_PREFIX = "pptxconv_user_"
 
 # Replacement table, used ONLY when the requested font is not installed (Always=false).
 # Every target is Vietnamese-capable (Carlito/Caladea/Liberation/Noto/DejaVu are bundled).
 SUBSTITUTIONS: dict[str, str] = {
-    "Calibri": "Carlito", "Calibri Light": "Carlito", "Cambria": "Caladea",
+    "Calibri": "Carlito", "Calibri Light": "Carlito", "Calibri (Body)": "Carlito", "Calibri (body)": "Carlito", "Cambria": "Caladea",
     "Arial": "Liberation Sans", "Arial Narrow": "Liberation Sans Narrow", "Arial Black": "Liberation Sans",
     "Helvetica": "Liberation Sans", "Helvetica Neue": "Liberation Sans", "Arial Unicode MS": "Noto Sans",
     "Times New Roman": "Liberation Serif", "Times": "Liberation Serif",
@@ -157,13 +158,6 @@ def _file_uri(p: Path) -> str:
     return p.resolve().as_uri()
 
 
-def _link_or_copy(src: Path, dst: Path) -> None:
-    try:
-        os.link(src, dst)
-    except OSError:
-        shutil.copyfile(src, dst)
-
-
 FONT_EXTS = {".ttf", ".otf", ".ttc", ".otc"}
 
 
@@ -194,17 +188,40 @@ class Session:
         subst = {s: d for s, d in SUBSTITUTIONS.items() if not self.index.has(s) and self.index.has(d)}
         self.substituted = subst
         (user / "registrymodifications.xcu").write_text(build_registry_xcu(subst), encoding="utf-8")
-        fdir = user / "fonts"
-        fdir.mkdir(exist_ok=True)
-        self.n_fonts = 0
+        self.n_fonts = self._install_user_fonts()
+
+    def _install_user_fonts(self) -> int:
+        """Copy the app's fonts into LibreOffice's own font folder, the only place headless Windows builds read.
+
+        A profile "user/fonts" folder is ignored there, so fonts put in it never reach the PDF.
+        Our copies carry a prefix, so removed fonts can be cleaned up without touching LibreOffice's own.
+        """
+        dest = paths.soffice_exe().parent.parent / "share" / "fonts" / "truetype"
+        wanted: dict[str, Path] = {}
         if self.user_fonts and self.user_fonts.is_dir():
-            for i, f in enumerate(sorted(self.user_fonts.rglob("*"))):
+            for f in sorted(self.user_fonts.rglob("*")):
                 if f.is_file() and f.suffix.lower() in FONT_EXTS:
-                    try:
-                        _link_or_copy(f, fdir / f"{i:03d}_{f.name}")
-                        self.n_fonts += 1
-                    except OSError as e:
-                        self.log(f"font not loaded: {f.name}: {e}")
+                    wanted[_USER_FONT_PREFIX + f.name.lower()] = f
+        if not dest.is_dir():
+            if wanted:
+                self.log(f"fonts not loaded: LibreOffice font folder missing: {dest}")
+            return 0
+        for old in dest.glob(_USER_FONT_PREFIX + "*"):
+            if old.name.lower() not in wanted:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        n = 0
+        for name, f in wanted.items():
+            target = dest / name
+            try:
+                if not target.exists() or target.stat().st_size != f.stat().st_size:
+                    shutil.copyfile(f, target)
+                n += 1
+            except OSError as e:
+                self.log(f"font not loaded: {f.name}: {e}")
+        return n
 
     # ---- conversion
     def convert(self, src: Path, kind: str = "slides", cancel: threading.Event | None = None,
